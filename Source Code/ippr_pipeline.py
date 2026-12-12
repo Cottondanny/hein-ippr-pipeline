@@ -1,14 +1,15 @@
 """Whole-liver CT pipeline.
 
-main() handles the terminal commands. run_phase1() compares enhancers.
-run_phase2() calibrates and evaluates the segmenters. A prototype can call
-predict_liver_slice() directly with one normalized image and the learned settings.
+main() handles the terminal commands. run_phase1() compares the enhancers.
+run_phase2() segments and scores the liver. A prototype can call
+predict_liver_slice() with one grayscale image and the chosen settings.
 """
 import os
 import re
 import sys
 import csv
- 
+from typing import NamedTuple
+
 import cv2
 import numpy as np
 import matplotlib
@@ -19,16 +20,47 @@ from skimage.filters import sobel, threshold_multiotsu, threshold_otsu
 from skimage.segmentation import watershed
 from skimage.measure import label, regionprops
 
-from ippr_settings import (
-    BODY_PCT, DATASET_DIR, DICE_TARGET, HOLDOUT_PATIENT, IMG_DIR, MASK_DIR,
-    NORMAL_PER_PATIENT, NPY_ROOT, N_TEST, OTSU_CLASS_COUNTS, OTSU_CLEANUP_RADII,
-    PATIENT_IDS, RESULT_DIR, SEG_SIGMA, SEGMENTATION_TEMPLATE, TUMOR_PER_PATIENT,
-    VOLUME_TEMPLATE, WATERSHED_CLEANUP_RADII, WATERSHED_DILATE_RADII,
-    WATERSHED_ERODE_RADII,
-)
+# ----------------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------------
+# Folders, found from where this file sits, so the code runs on any computer.
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))   # the Hein Pipeline folder
+SOURCE_IMAGES_DIR = os.path.join(PROJECT_DIR, "Images", "source")
+OUTPUT_IMAGES_DIR = os.path.join(PROJECT_DIR, "Images", "output")
+VOLUME_TEMPLATE = os.path.join(SOURCE_IMAGES_DIR, "volume", "volume-{pid}.nii")
+SEGMENTATION_TEMPLATE = os.path.join(SOURCE_IMAGES_DIR, "segmentation", "segmentation-{pid}.nii")
+NPY_ROOT = os.path.join(OUTPUT_IMAGES_DIR, "ct_and_mask_slices")
+DATASET_DIR = os.path.join(OUTPUT_IMAGES_DIR, "dataset_percentile")
+IMG_DIR = os.path.join(DATASET_DIR, "images")
+MASK_DIR = os.path.join(DATASET_DIR, "masks")
+RESULT_DIR = os.path.join(DATASET_DIR, "results_enhancement")
+
+# Patients and split. Patients 1 and 2 are the training images. Patient 7 is held out,
+# and its last N_TEST exported slices are the test images.
+PATIENT_IDS = (1, 2, 7)
+HOLDOUT_PATIENT = 7
+N_TEST = 10
+
+# Export: slices picked per patient, and the body percentiles that become black and white.
+NORMAL_PER_PATIENT = 14
+TUMOR_PER_PATIENT = 6
+BODY_PCT = (5, 95)
+
+# Segmentation. The pass mark is the mean Dice over the training images.
+DICE_TARGET = 0.75
+SEG_SIGMA = 2.0               # Gaussian smoothing before segmentation
+LIVER_SEARCH_FRACTION = 0.5   # look for the liver in the left half of the body's width
+# OTSU_CLASSES and WATERSHED_SETTINGS were chosen by mean Dice on the training images,
+# with the HE and Bilateral enhancers. The masks were used only to score each try.
+# The search tried 3, 4 and 5 classes, and every combination of band width 1.0, 1.5, 2.0, 2.5,
+# core radius 3, 5, 7, 10 and background width 2.5, 3.5.
+OTSU_CLASSES = 5
+OTSU_CLEANUP_RADII = (7, 7)           # opening and closing radius
+WATERSHED_SETTINGS = (2.5, 5, 3.5)    # band width, core radius, background width
+WATERSHED_CLEANUP_RADII = (5, 5)      # opening and closing radius
 
 # ----------------------------------------------------------------------------
-# STEP 0: save CT and mask slices, then export matching PNGs
+# Step 0: save CT and mask slices, then export matching PNGs
 # ----------------------------------------------------------------------------
 def extract_ct_and_mask_slices():
     """Save each CT slice and its matching mask as separate .npy files."""
@@ -72,8 +104,8 @@ def to_uint8(ct_slice):
         return (ct_slice >= high).astype(np.uint8) * 255
     scaled = (np.clip(ct_slice, low, high) - low) / (high - low) * 255
     return scaled.astype(np.uint8)
- 
- 
+
+
 def evenly(items, n):
     """n evenly spaced items from a list."""
     if not items:
@@ -83,8 +115,8 @@ def evenly(items, n):
     for index in positions:
         selected.append(items[index])
     return selected
- 
- 
+
+
 def npy_filenames(folder):
     filenames = set()
     for filename in os.listdir(folder):
@@ -94,13 +126,13 @@ def npy_filenames(folder):
 
 
 def export_dataset():
-    """.npy slices -> 8-bit PNG images + masks + labels.csv (picks a balanced set of slices per patient)."""
+    """Pick slices for each patient and save them as 8-bit PNG images, PNG masks and labels.csv."""
     patient_files = {}
     for patient_id in PATIENT_IDS:
         ct_dir = os.path.join(NPY_ROOT, "CT_Slices", f"Patient_{patient_id}")
         seg_dir = os.path.join(NPY_ROOT, "Segmentation_Slices", f"Patient_{patient_id}")
         if not os.path.isdir(ct_dir) or not os.path.isdir(seg_dir):
-            sys.exit(f"Patient {patient_id}: missing paired .npy folders under {NPY_ROOT}. Run extract or set IPPR_NPY.")
+            sys.exit(f"Patient {patient_id}: missing paired .npy folders under {NPY_ROOT}. Run extract first.")
         ct_files = npy_filenames(ct_dir)
         seg_files = npy_filenames(seg_dir)
         if not ct_files or ct_files != seg_files:
@@ -111,15 +143,17 @@ def export_dataset():
     os.makedirs(MASK_DIR, exist_ok=True)
     labels = []
     for patient_id, (ct_dir, seg_dir, files) in patient_files.items():
+        # Keep only the filenames, not the arrays, so long scans fit in memory.
         liver, tumor = [], []
-        for filename in files:                         # keep only yes/no flags so 400-slice patients don't eat memory
+        for filename in files:
             mask = np.load(os.path.join(seg_dir, filename))
             if (mask >= 1).any():
                 liver.append(filename)
             if (mask == 2).any():
                 tumor.append(filename)
         tumor_set = set(tumor)
-        lo, hi = int(len(liver) * 0.1), int(len(liver) * 0.9)          # skip the tiny slices at both ends
+        # Skip the first and last 10% of liver slices, where the liver is very small.
+        lo, hi = int(len(liver) * 0.1), int(len(liver) * 0.9)
         central = []
         for filename in liver[lo:hi]:
             if filename not in tumor_set:
@@ -128,24 +162,29 @@ def export_dataset():
         tumor_slices = evenly(tumor, TUMOR_PER_PATIENT)
         picks = sorted(set(normal_slices + tumor_slices), key=sort_key)
         for filename in picks:
-            name = f"p{patient_id}_{filename[:-4]}.png"                              # e.g. p1_slice_045.png
+            name = f"p{patient_id}_{filename[:-4]}.png"  # for example p1_slice_045.png
             ct = np.load(os.path.join(ct_dir, filename)).astype(np.float64)
             mask = np.load(os.path.join(seg_dir, filename))
             if ct.ndim != 2 or ct.shape != mask.shape:
                 raise ValueError(f"{name}: expected matching 2D CT and segmentation arrays")
+            # The .npy slices come out upside down (spine at the top). Flip both
+            # arrays the same way so the PNGs use the usual radiology view:
+            # spine at the bottom, liver on the image's left.
+            ct = np.flipud(ct)
+            mask = np.flipud(mask)
             if not cv2.imwrite(os.path.join(IMG_DIR, name), to_uint8(ct)):
                 raise OSError(f"Could not save image {name}")
             if not cv2.imwrite(os.path.join(MASK_DIR, name), (mask >= 1).astype(np.uint8) * 255):
                 raise OSError(f"Could not save mask {name}")
-            labels.append([name, 1, int(filename in tumor_set)])              # liver=1 always, tumor=1 if present
+            labels.append([name, 1, int(filename in tumor_set)])  # liver is always 1, tumor is 1 if present
         print(f"patient {patient_id}: {len(files)} slices, exported {len(picks)}")
     with open(os.path.join(DATASET_DIR, "labels.csv"), "w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(["image", "liver", "tumor"])
         writer.writerows(labels)
     print(f"Done: {len(labels)} images.")
- 
- 
+
+
 # ----------------------------------------------------------------------------
 # Loading
 # ----------------------------------------------------------------------------
@@ -154,8 +193,8 @@ def sort_key(path):
     for digits in re.findall(r"\d+", os.path.basename(path)):
         numbers.append(int(digits))
     return tuple(numbers)
- 
- 
+
+
 def load_dataset(patient_ids=None):
     """Returns list of (name, image uint8, liver mask bool), sorted by patient then slice."""
     labels_path = os.path.join(DATASET_DIR, "labels.csv")
@@ -195,7 +234,7 @@ def split_dataset(dataset):
     # Sort by numeric slice ID even if filenames were supplied out of order.
     entries = sorted(dataset, key=entry_sort_key)
     for entry in entries:
-        patient, slice_number = sort_key(entry[0])
+        patient = sort_key(entry[0])[0]
         if patient not in by_patient:
             raise ValueError(f"Unexpected patient in {entry[0]}; expected {PATIENT_IDS}")
         by_patient[patient].append(entry)
@@ -220,56 +259,74 @@ def write_split_manifest(split):
         for role, entries in zip(("development", "evaluation", "unused_holdout"), split):
             for name, _, _ in entries:
                 writer.writerow([name, *sort_key(name), role])
- 
- 
+
+
 def body_mask(image):
-    """Everything inside the patient's body outline (used as 'background + organs' region)."""
+    """Everything inside the patient's body outline."""
     rough = cv2.morphologyEx((image > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     return ndi.binary_fill_holes(rough)
- 
- 
+
+
 # ----------------------------------------------------------------------------
-# PHASE 1: six enhancers, ALL applied to the original image
+# Phase 1: six enhancers, each applied to the original image
 # ----------------------------------------------------------------------------
-def f_bilateral(image):        # spatial 1: edge-preserving smoothing
+def f_bilateral(image):        # spatial 1: smoothing that keeps edges
     return cv2.bilateralFilter(image, d=9, sigmaColor=25, sigmaSpace=75)
- 
- 
+
+
 def f_median(image):           # spatial 2: standard smoothing
     return cv2.medianBlur(image, 5)
- 
- 
+
+
 def f_he(image):               # histogram 1: global histogram equalization
     return cv2.equalizeHist(image)
- 
- 
+
+
 def f_clahe(image):            # histogram 2: local (tile-based) equalization with a clip limit
     return cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(image)
- 
- 
+
+
 def distance_from_center(shape):
     rows, cols = shape
     r, c = np.ogrid[:rows, :cols]
     return np.sqrt((r - rows // 2) ** 2 + (c - cols // 2) ** 2)
- 
- 
-def f_butterworth(image, cutoff=60, order=2):   # frequency 1: lowpass (keeps smooth stuff, drops fast noise)
+
+
+def log_magnitude_spectrum(image):
+    """2D-DFT of the slice, zero frequency moved to the centre, shown as log(1 + |F(u, v)|).
+    The log is needed because the centre (overall brightness) is millions of times
+    larger than the fine-detail frequencies, so a plain magnitude plot looks like one dot."""
+    spectrum = np.fft.fftshift(np.fft.fft2(image.astype(np.float64)))
+    return np.log1p(np.abs(spectrum))
+
+
+def butterworth_transfer(shape, cutoff=60, order=2):
+    """H(u, v) = 1 / (1 + (D / D0)^(2n)): close to 1 near the centre, falls towards 0 far out."""
+    return 1 / (1 + (distance_from_center(shape) / cutoff) ** (2 * order))
+
+
+def homomorphic_transfer(shape, d0=30, gamma_low=0.8, gamma_high=1.2, c=1.0):
+    """H(u, v) = (gH - gL)(1 - exp(-c D^2 / D0^2)) + gL: below 1 at low frequencies, above 1 at high ones."""
+    distance_squared = distance_from_center(shape) ** 2
+    return (gamma_high - gamma_low) * (1 - np.exp(-c * distance_squared / d0 ** 2)) + gamma_low
+
+
+def f_butterworth(image, cutoff=60, order=2):   # frequency 1: low-pass, keeps slow changes and removes fine noise
     frequencies = np.fft.fft2(image)
     spectrum = np.fft.fftshift(frequencies)
-    mask = 1 / (1 + (distance_from_center(image.shape) / cutoff) ** (2 * order))
+    mask = butterworth_transfer(image.shape, cutoff, order)
     filtered_frequencies = np.fft.ifftshift(spectrum * mask)
     result = np.fft.ifft2(filtered_frequencies).real
     return np.clip(result, 0, 255).astype(np.uint8)
- 
- 
+
+
 def f_homomorphic(image, d0=30, gamma_low=0.8, gamma_high=1.2, c=1.0):
-    """frequency 2: homomorphic. Brightness = lighting x tissue, log turns the multiplication into addition,
-    so we can calm the slow lighting changes (gamma_low) and boost the detail (gamma_high)."""
+    """Frequency 2: homomorphic filter. Brightness is lighting times tissue. The log turns that product
+    into a sum, so slow lighting changes can be reduced (gamma_low) and detail boosted (gamma_high)."""
     log_image = np.log1p(image.astype(np.float64))
     frequencies = np.fft.fft2(log_image)
     spectrum = np.fft.fftshift(frequencies)
-    distance_squared = distance_from_center(image.shape) ** 2
-    gain = (gamma_high - gamma_low) * (1 - np.exp(-c * distance_squared / d0 ** 2)) + gamma_low
+    gain = homomorphic_transfer(image.shape, d0, gamma_low, gamma_high, c)
     filtered_frequencies = np.fft.ifftshift(spectrum * gain)
     filtered_log_image = np.fft.ifft2(filtered_frequencies).real
     result = np.expm1(filtered_log_image)
@@ -277,22 +334,22 @@ def f_homomorphic(image, d0=30, gamma_low=0.8, gamma_high=1.2, c=1.0):
     if low == high:
         return np.clip(result, 0, 255).astype(np.uint8)
     return (np.clip((result - low) / (high - low), 0, 1) * 255).astype(np.uint8)
- 
- 
+
+
 ENHANCERS = {
     "Bilateral": f_bilateral, "Median": f_median,
     "HE": f_he, "CLAHE": f_clahe,
     "Butterworth": f_butterworth, "Homomorphic": f_homomorphic,
 }
- 
- 
+
+
 def psnr(reference, test):
     mse = np.mean((reference.astype(float) - test.astype(float)) ** 2)
     return 100.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse)
- 
- 
+
+
 def cnr(image, liver_mask, body):
-    """|liver mean - background mean| / background std. Same background for every method, so it's fair."""
+    """|liver mean - background mean| / background std. Every method uses the same background."""
     background = image[body & ~liver_mask]
     if background.size < 2 or not liver_mask.any():
         return np.nan
@@ -303,11 +360,10 @@ def cnr(image, liver_mask, body):
 
 
 def enhancement_scores(means):
-    """Min-max PSNR and CNR across methods, then give each column half the weight.
+    """Scale PSNR and CNR to 0-1 across the methods, then average them with equal weight.
 
-    A constant column contributes 0.5 for every method. Invalid values stop
-    ranking so every method is compared on the same slices and both metrics.
-    Exact score ties prefer higher raw CNR, then alphabetical method name.
+    If every method has the same value in a column, each gets 0.5 for it.
+    Missing or infinite values raise an error instead of being ranked.
     """
     means = np.asarray(means, dtype=float)
     if not np.isfinite(means).all():
@@ -326,9 +382,8 @@ def enhancement_scores(means):
 
 
 def enhancement_rank_order(row):
-    name, fidelity, contrast, variability, norm_psnr, norm_cnr, score, selected = row
     # Higher score comes first. CNR and method name break ties.
-    return (-score, -contrast, name)
+    return (-row["combined_score"], -row["avg_cnr"], row["method"])
 
 
 def run_phase1(dataset):
@@ -344,7 +399,7 @@ def run_phase1(dataset):
             contrast = cnr(enhanced_image, mask, body)
             if not np.isfinite([fidelity, contrast]).all():
                 raise ValueError(f"{filename}, {name}: invalid PSNR or CNR; check liver and body background")
-            # Grayscale variability reflects both grain and genuine tissue differences.
+            # The liver's gray-level spread is reported only. It is not part of the score.
             scores[name].append((fidelity, contrast, enhanced_image[mask].std()))
 
     names = list(scores)
@@ -357,27 +412,29 @@ def run_phase1(dataset):
     for index, name in enumerate(names):
         fidelity, contrast, variability = averages[index]
         norm_psnr, norm_cnr = scaled[index]
-        rows.append([name, fidelity, contrast, variability, norm_psnr, norm_cnr, combined[index], False])
+        rows.append({"method": name, "avg_psnr": fidelity, "avg_cnr": contrast, "avg_liver_gray_std": variability,
+                     "normalized_psnr": norm_psnr, "normalized_cnr": norm_cnr, "combined_score": combined[index]})
     rows.sort(key=enhancement_rank_order)
-    rows[0][-1] = True
-    best = rows[0][0]
+    best = rows[0]["method"]
+    for row in rows:
+        row["selected"] = row["method"] == best
 
     print(f"Averages over {len(dataset)} development images")
     print(f"{'method':>12} | {'PSNR (dB)':>9} | {'CNR':>7} | {'Liver std':>9} | {'PSNR 0–1':>8} | {'CNR 0–1':>8} | score")
-    for name, fidelity, contrast, variability, norm_psnr, norm_cnr, score, _ in rows:
-        print(f"{name:>12} | {fidelity:9.3f} | {contrast:7.3f} | {variability:9.3f} | "
-              f"{norm_psnr:8.4f} | {norm_cnr:8.4f} | {score:.4f}")
+    for row in rows:
+        print(f"{row['method']:>12} | {row['avg_psnr']:9.3f} | {row['avg_cnr']:7.3f} | "
+              f"{row['avg_liver_gray_std']:9.3f} | {row['normalized_psnr']:8.4f} | "
+              f"{row['normalized_cnr']:8.4f} | {row['combined_score']:.4f}")
     print(f"\nBEST: {best}")
- 
+
     with open(os.path.join(RESULT_DIR, "phase1_results.csv"), "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["method", "avg_psnr", "avg_cnr", "avg_liver_gray_std",
-                         "normalized_psnr", "normalized_cnr", "combined_score", "selected"])
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
         writer.writerows(rows)
     with open(os.path.join(RESULT_DIR, "best_enhancer.txt"), "w") as f:
         f.write(best)
- 
-    # picture for the report: original + 6 enhanced, on the middle image
+
+    # Report figure: the middle image and its six enhanced versions.
     filename, image, _ = dataset[len(dataset) // 2]
     fig, panels = plt.subplots(2, 4, figsize=(16, 8))
     panels = panels.ravel()
@@ -391,34 +448,64 @@ def run_phase1(dataset):
         panel.axis("off")
     fig.savefig(os.path.join(RESULT_DIR, "phase1_comparison.png"), dpi=120, bbox_inches="tight")
     plt.close(fig)
+    save_spectrum_figure(filename, image)
     return best
- 
- 
+
+
+def save_spectrum_figure(filename, image):
+    """Report figure for the frequency-domain filters: the slice's log-magnitude spectrum,
+    each filter's transfer function, the filtered spectrum, and the image after filtering."""
+    spectrum = log_magnitude_spectrum(image)
+    butterworth = butterworth_transfer(image.shape)
+    homomorphic = homomorphic_transfer(image.shape)
+    log_image_spectrum = log_magnitude_spectrum(np.log1p(image.astype(np.float64)))
+    panels_data = [
+        ("Original", image, "gray"),
+        ("Log-magnitude spectrum", spectrum, "gray"),
+        ("Butterworth H(u,v), D0=60, n=2", butterworth, "viridis"),
+        ("Spectrum x Butterworth", np.log1p(np.expm1(spectrum) * butterworth), "gray"),
+        ("Butterworth output", f_butterworth(image), "gray"),
+        ("Spectrum of log(1 + image)", log_image_spectrum, "gray"),
+        ("Homomorphic H(u,v), D0=30", homomorphic, "viridis"),
+        ("Homomorphic output", f_homomorphic(image), "gray"),
+    ]
+    fig, panels = plt.subplots(2, 4, figsize=(18, 9))
+    fig.suptitle(f"Frequency domain, {filename}")
+    for panel, (title, values, cmap) in zip(panels.ravel(), panels_data):
+        shown = panel.imshow(values, cmap=cmap)
+        panel.set_title(title)
+        panel.axis("off")
+        if cmap == "viridis":
+            fig.colorbar(shown, ax=panel, fraction=0.046)
+    fig.savefig(os.path.join(RESULT_DIR, "phase1_spectrum.png"), dpi=120, bbox_inches="tight")
+    plt.close(fig)
+
+
 # ----------------------------------------------------------------------------
-# PHASE 2: segmentation ON TOP OF the best enhanced image
+# Phase 2: segmentation of the enhanced image
 # ----------------------------------------------------------------------------
 def disk(radius):
     """Custom structuring element: filled circle."""
     y, x = np.ogrid[-radius:radius + 1, -radius:radius + 1]
     return (x ** 2 + y ** 2 <= radius ** 2).astype(np.uint8)
- 
- 
+
+
 def clean_mask(raw, open_r=OTSU_CLEANUP_RADII[0], close_r=OTSU_CLEANUP_RADII[1]):
-    """Opening removes specks/thin bridges, closing fills gaps, fill_holes fills voids."""
+    """Opening removes specks and thin bridges, closing fills gaps, and hole filling fills voids."""
     mask = cv2.morphologyEx(raw.astype(np.uint8), cv2.MORPH_OPEN, disk(open_r))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, disk(close_r))
     return ndi.binary_fill_holes(mask).astype(np.uint8)
- 
- 
-def keep_liver_component(mask, side):
-    """Biggest blob whose centre is on the liver's side of the image (side is LEARNED from training masks)."""
+
+
+def keep_liver_component(mask):
+    """Biggest blob whose centre is on the liver's side of the image (a fixed rule, see LIVER_SIDE)."""
     labeled = label(mask)
     width = mask.shape[1]
     regions = regionprops(labeled)
     good = []
     for region in regions:
         on_left = region.centroid[1] < width / 2
-        if on_left == (side == "left"):
+        if on_left == (LIVER_SIDE == "left"):
             good.append(region)
     pool = good if good else regions
     if not pool:
@@ -428,37 +515,80 @@ def keep_liver_component(mask, side):
         if region.area > largest.area:
             largest = region
     return (labeled == largest.label).astype(np.uint8)
- 
- 
+
+
 def smooth_for_segmentation(image):
-    """Gaussian smoothing as the first step of segmentation. Without it, noisy (especially CLAHE) images
-    break into salt-and-pepper after thresholding and morphological opening deletes everything."""
+    """Gaussian smoothing before segmentation. Without it, noisy images such as CLAHE output break
+    into scattered dots after thresholding, and the opening step removes them all."""
     return cv2.GaussianBlur(image, (0, 0), SEG_SIGMA)
- 
- 
-def prepare(entry, enhancer):
-    name, image, truth = entry
-    enhanced, body = prepare_image(image, enhancer)
-    return name, image, enhanced, truth.astype(np.uint8), body
 
 
 def prepare_image(image, enhancer):
     return smooth_for_segmentation(enhancer(image)), body_mask(image)
- 
- 
-def learn_reference(prepared):
-    """From TRAINING images only: typical liver brightness in the enhanced image + which side the liver is on."""
-    liver_pixels = []
-    columns = []
-    for filename, original, enhanced, truth, body in prepared:
-        liver_pixels.append(enhanced[truth > 0])
-        center_row, center_column = ndi.center_of_mass(truth)
-        columns.append(center_column)
-    values = np.concatenate(liver_pixels)
-    side = "left" if np.mean(columns) < prepared[0][1].shape[1] / 2 else "right"
-    return values.mean(), values.std(), side
- 
- 
+
+
+def body_box(body):
+    """First and last row and column of the body outline."""
+    rows = np.flatnonzero(body.any(axis=1))
+    cols = np.flatnonzero(body.any(axis=0))
+    return rows[0], rows[-1], cols[0], cols[-1]
+
+
+# ----------------------------------------------------------------------------
+# Finding the liver from the image alone
+# ----------------------------------------------------------------------------
+# Segmentation never uses a ground-truth mask, not even from the training patients.
+# It relies on two pieces of general anatomy and on measurements of the image itself:
+#   1. The export step flips every slice into the radiology view, where the liver is on the image's left.
+#   2. In the left part of the body, the liver is the largest soft organ, so its brightness is the most
+#      common one there.
+# Ground-truth masks are used only afterwards, to score the result (Dice, IoU, green outline).
+LIVER_SIDE = "left"
+
+
+class LiverBrightness(NamedTuple):
+    """This image's liver brightness, measured from the image itself."""
+    mean: float          # most common brightness in the liver search area
+    std: float           # spread of that brightness
+
+
+def liver_search_area(body):
+    """The left part of the body, where the liver sits in the radiology view.
+    LIVER_SEARCH_FRACTION sets how much of the body's width counts, from its left edge."""
+    top, bottom, left, right = body_box(body)
+    columns = np.arange(body.shape[1])[None, :]
+    return body & (columns <= left + LIVER_SEARCH_FRACTION * (right - left))
+
+
+def estimate_liver_brightness(enh, body):
+    """Estimate the liver's brightness in this image without any mask.
+
+    1. Keep the pixels in the liver search area.
+    2. Drop the dark ones (air, lung, fat) with Otsu's threshold over the whole body.
+    3. Count how many pixels have each brightness (the histogram) and smooth the counts a little.
+    4. The highest peak is the liver, because it is the largest soft organ in that area.
+    5. The spread comes from the width of that peak at half its height. For a bell-shaped peak,
+       width at half height = 2.355 x standard deviation.
+    Returns None when the body is empty or nothing is left after step 2.
+    """
+    if not body.any():
+        return None
+    pixels = enh[liver_search_area(body)]
+    pixels = pixels[pixels > threshold_otsu(enh[body])]
+    if pixels.size == 0:
+        return None
+    counts = ndi.gaussian_filter1d(np.bincount(pixels, minlength=256).astype(np.float64), 3)
+    peak = int(np.argmax(counts))
+    half_height = counts[peak] / 2
+    low = peak
+    while low > 0 and counts[low - 1] >= half_height:
+        low -= 1
+    high = peak
+    while high < len(counts) - 1 and counts[high + 1] >= half_height:
+        high += 1
+    return LiverBrightness(float(peak), max((high - low) / 2.355, 1.0))
+
+
 def multi_otsu_classes(enh, body, classes):
     thresholds = threshold_multiotsu(enh[body], classes=classes)
     class_map = np.digitize(enh, bins=thresholds)
@@ -472,53 +602,76 @@ def multi_otsu_classes(enh, body, classes):
     return class_map, class_means
 
 
-def multi_otsu_mask(class_map, class_means, body, ref_mean, side):
-    liver_class = int(np.argmin(np.abs(np.array(class_means) - ref_mean)))
+def multi_otsu_mask(class_map, class_means, body, liver_mean):
+    liver_class = int(np.argmin(np.abs(np.array(class_means) - liver_mean)))
     raw = (class_map == liver_class) & body
-    return keep_liver_component(clean_mask(raw), side)
+    return keep_liver_component(clean_mask(raw))
 
 
-# Method A (thresholding): Multi-Otsu, keep the brightness class closest to the typical liver brightness
-def seg_multi_otsu(enh, body, ref_mean, side, classes=4):
+def seg_multi_otsu(enh, body, classes=OTSU_CLASSES):
+    """Method A, thresholding: split the body into brightness classes with Multi-Otsu and keep
+    the class closest to this image's liver brightness."""
+    liver = estimate_liver_brightness(enh, body)
+    if liver is None:
+        return np.zeros(enh.shape, dtype=np.uint8)
     class_map, class_means = multi_otsu_classes(enh, body, classes)
-    return multi_otsu_mask(class_map, class_means, body, ref_mean, side)
- 
-# Method B: marker-controlled watershed on the edge (gradient) map
-def seg_watershed(enh, body, ref_mean, side, classes=4, erode_r=10, dilate_r=10):
-    rough = seg_multi_otsu(enh, body, ref_mean, side, classes)
-    return watershed_from_rough(enh, rough, side, erode_r, dilate_r)
+    return multi_otsu_mask(class_map, class_means, body, liver.mean)
 
 
-def watershed_from_rough(enh, rough, side, erode_r, dilate_r):
-    """Think of the Sobel edge map as a landscape: flat areas are valleys, strong edges are ridges.
-    We plant a 'sure liver' marker and a 'sure not-liver' marker, then flood from both.
-    The two floods meet on the ridge = the strongest edge between them, so the border snaps to a real edge."""
-    if not rough.any():
-        return rough
-    sure_liver = cv2.erode(rough, disk(erode_r))                    # shrink: pixels we are certain about
-    if not sure_liver.any():
-        sure_liver = cv2.erode(rough, disk(max(1, erode_r // 3)))   # small liver: shrink less
-    if not sure_liver.any():
-        return rough
-    sure_background = 1 - cv2.dilate(rough, disk(dilate_r))         # grow: everything clearly outside
+def seg_watershed(enh, body, band_width=WATERSHED_SETTINGS[0], core_radius=WATERSHED_SETTINGS[1],
+                  background_width=WATERSHED_SETTINGS[2]):
+    """Method B, region-based: marker-controlled watershed on the Sobel edge map.
+
+    It does not use the Multi-Otsu result. The edge map works like a landscape: flat areas are
+    valleys and strong edges are ridges. Floods start from a liver marker and from background
+    markers, and the liver's border ends up where they meet, on the strongest edges.
+
+    1. Candidate tissue: pixels within band_width spreads of this image's liver brightness.
+    2. Erode the candidates with a disk of core_radius so only solid interiors remain (thin bridges
+       between the liver and touching organs such as the stomach break here).
+    3. The liver marker is the largest interior whose centre lies in the liver search area
+       (the left part of the body). Every other interior marks a different organ of similar
+       brightness, so it becomes a background marker and competes with the liver flood.
+    4. Outside the body, and tissue far from liver brightness (fat, air, bone), are also background markers.
+    """
+    liver = estimate_liver_brightness(enh, body)
+    if liver is None:
+        return np.zeros(enh.shape, dtype=np.uint8)
+    search_area = liver_search_area(body)
+    distance_from_liver = np.abs(enh.astype(np.float64) - liver.mean)
+
+    candidates = body & (distance_from_liver <= band_width * liver.std)
+    interiors = cv2.erode(candidates.astype(np.uint8), disk(core_radius))
+    labeled = label(interiors)
+    best_label, best_area = 0, 0
+    for region in regionprops(labeled):
+        centre_row, centre_col = (int(round(value)) for value in region.centroid)
+        if search_area[centre_row, centre_col] and region.area > best_area:
+            best_label, best_area = region.label, region.area
+    if best_label == 0:
+        return np.zeros(enh.shape, dtype=np.uint8)
+
     markers = np.zeros(enh.shape, dtype=np.int32)
-    markers[sure_background > 0] = 1
-    markers[sure_liver > 0] = 2
-    landscape = sobel(enh.astype(np.float64))                       # edge strength
+    markers[~body] = 1
+    clearly_not_liver = body & (distance_from_liver > background_width * liver.std)
+    markers[cv2.erode(clearly_not_liver.astype(np.uint8), disk(2)) > 0] = 1
+    markers[(labeled > 0) & (labeled != best_label)] = 1
+    markers[labeled == best_label] = 2
+    landscape = sobel(enh.astype(np.float64))  # edge strength
     flooded = watershed(landscape, markers)
-    return keep_liver_component(clean_mask(flooded == 2, *WATERSHED_CLEANUP_RADII), side)
- 
- 
+    return keep_liver_component(clean_mask(flooded == 2, *WATERSHED_CLEANUP_RADII))
+
+
 def dice_score(pred, truth):
     total = pred.sum() + truth.sum()
     return 2 * np.logical_and(pred, truth).sum() / total if total else 1.0
- 
- 
+
+
 def iou_score(pred, truth):
     union = np.logical_or(pred, truth).sum()
     return np.logical_and(pred, truth).sum() / union if union else 1.0
- 
- 
+
+
 def overlay(image, pred, truth):
     """Green = ground truth, red = our result (drawn in BGR, returned as RGB for saving/plotting)."""
     color = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
@@ -526,132 +679,108 @@ def overlay(image, pred, truth):
         contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         cv2.drawContours(color, contours, -1, bgr, 1)
     return cv2.cvtColor(color, cv2.COLOR_BGR2RGB)
- 
- 
-def tune_segmentation(development, enhancer_names):
-    """Use pooled development Dice to choose one setting for the compared enhancers."""
-    references = {}
-    training_images = []
-    for name in enhancer_names:
-        prepared = []
-        for entry in development:
-            prepared.append(prepare(entry, ENHANCERS[name]))
-        references[name] = learn_reference(prepared)
-        brightness, _, side = references[name]
-        for filename, original, enhanced, truth, body in prepared:
-            training_images.append((enhanced, body, truth, brightness, side))
-
-    # First choose the brightness class count with the highest mean Dice.
-    best_score = -1
-    for classes in OTSU_CLASS_COUNTS:
-        scores = []
-        for enhanced, body, truth, brightness, side in training_images:
-            prediction = seg_multi_otsu(enhanced, body, brightness, side, classes)
-            scores.append(dice_score(prediction, truth))
-        average = np.mean(scores)
-        if average > best_score:
-            best_score = average
-            best_classes = classes
-
-    # The rough mask stays the same while we try different marker sizes.
-    watershed_inputs = []
-    for enhanced, body, truth, brightness, side in training_images:
-        rough = seg_multi_otsu(enhanced, body, brightness, side, best_classes)
-        watershed_inputs.append((enhanced, rough, truth, side))
-
-    best_score = -1
-    for erosion in WATERSHED_ERODE_RADII:
-        for dilation in WATERSHED_DILATE_RADII:
-            scores = []
-            for enhanced, rough, truth, side in watershed_inputs:
-                prediction = watershed_from_rough(enhanced, rough, side, erosion, dilation)
-                scores.append(dice_score(prediction, truth))
-            average = np.mean(scores)
-            if average > best_score:
-                best_score = average
-                best_radii = (erosion, dilation)
-
-    return references, best_classes, best_radii
 
 
-def predict_liver_slice(image, enhancer_name, reference, classes, radii):
-    """Predict both whole-liver masks for one normalized grayscale PNG image."""
-    liver_brightness, _, liver_side = reference
-    erosion_radius, dilation_radius = radii
+def predict_liver_slice(image, enhancer_name="Bilateral", classes=OTSU_CLASSES, watershed_settings=WATERSHED_SETTINGS):
+    """Predict both whole-liver masks for one normalized grayscale PNG image. No mask is needed.
+    The two methods run independently on the same enhanced image."""
     enhancer = ENHANCERS[enhancer_name]
     enhanced, body = prepare_image(image, enhancer)
-    rough_mask = seg_multi_otsu(enhanced, body, liver_brightness, liver_side, classes)
-    watershed_mask = watershed_from_rough(enhanced, rough_mask, liver_side, erosion_radius, dilation_radius)
-    return {"MultiOtsu": rough_mask, "Watershed": watershed_mask}
+    otsu_mask = seg_multi_otsu(enhanced, body, classes)
+    watershed_mask = seg_watershed(enhanced, body, *watershed_settings)
+    return {"MultiOtsu": otsu_mask, "Watershed": watershed_mask}
 
 
-def evaluate_segmentation(test, enhancer_name, reference, classes, radii):
-    ref_mean, ref_std, side = reference
+# Prefix for each method's columns in the phase 2 CSV files.
+METHOD_COLUMN_PREFIX = {"MultiOtsu": "otsu", "Watershed": "watershed"}
+
+
+def evaluate_segmentation(images, image_set, enhancer_name, classes, watershed_settings):
+    """Segment and score every image in one set ("training" or "test").
+    Returns the image names and, for each method, one (Dice, IoU) pair per image."""
     out_dir = os.path.join(RESULT_DIR, "overlays", enhancer_name)
     os.makedirs(out_dir, exist_ok=True)
-    print(f"\n{enhancer_name}: development liver brightness {ref_mean:.1f} +/- {ref_std:.1f}, side {side}")
+    print(f"\n{enhancer_name}, {image_set} images ({len(images)})")
 
-    rows = []
-    for name, image, truth in test:
-        predictions = predict_liver_slice(image, enhancer_name, reference, classes, radii)
-        row = [name]
+    image_names = []
+    scores = {}
+    for name, image, truth in images:
+        image_names.append(name)
+        predictions = predict_liver_slice(image, enhancer_name, classes, watershed_settings)
         for method_name, pred in predictions.items():
-            row += [dice_score(pred, truth), iou_score(pred, truth)]
+            scores.setdefault(method_name, []).append((dice_score(pred, truth), iou_score(pred, truth)))
             cv2.imwrite(os.path.join(out_dir, f"{name[:-4]}_{method_name}_mask.png"), pred * 255)
             cv2.imwrite(os.path.join(out_dir, f"{name[:-4]}_{method_name}_overlay.png"),
                         cv2.cvtColor(overlay(image, pred, truth), cv2.COLOR_RGB2BGR))
-        rows.append(row)
- 
-    print(f"\n{'image':>16} | {'Otsu Dice':>9} {'IoU':>6} | {'Watershed Dice':>14} {'IoU':>6}")
-    for r in rows:
-        print(f"{r[0]:>16} | {r[1]:>9.3f} {r[2]:>6.3f} | {r[3]:>14.3f} {r[4]:>6.3f}")
-    image_scores = []
-    for row in rows:
-        image_scores.append(row[1:])  # Skip the filename.
-    means = np.mean(image_scores, axis=0)
-    print(f"{'MEAN':>16} | {means[0]:>9.3f} {means[1]:>6.3f} | {means[2]:>14.3f} {means[3]:>6.3f}")
+
+    methods = list(scores)
+    means = {}
+    for method in methods:
+        means[method] = np.mean(scores[method], axis=0)
+
+    print(f"{'image':>16} | " + " | ".join(f"{method + ' Dice':>14} {'IoU':>6}" for method in methods))
+    for index, name in enumerate(image_names):
+        cells = [f"{scores[method][index][0]:>14.3f} {scores[method][index][1]:>6.3f}" for method in methods]
+        print(f"{name:>16} | " + " | ".join(cells))
+    cells = [f"{means[method][0]:>14.3f} {means[method][1]:>6.3f}" for method in methods]
+    print(f"{'MEAN':>16} | " + " | ".join(cells))
+
     target = f"{100 * DICE_TARGET:g}%"
-    for label_name, col in [("MultiOtsu", 1), ("Watershed", 3)]:
-        verdict = "PASS" if means[col - 1] >= DICE_TARGET else f"BELOW {target}"
-        fails = []
-        for row in rows:
-            if row[col] < DICE_TARGET:
-                fails.append(row[0])
-        print(f"{label_name}: mean Dice {means[col - 1]:.3f} -> {verdict}; images under {target}: {fails}")
- 
-    return rows, means
+    # The target is applied to the mean Dice. Slices under the target are still listed
+    # so they can be discussed as failure cases.
+    for method in methods:
+        dice_values = [dice for dice, _ in scores[method]]
+        under_target = [name for name, dice in zip(image_names, dice_values) if dice < DICE_TARGET]
+        verdict = "PASS" if means[method][0] >= DICE_TARGET else "FAIL"
+        print(f"{method}: mean Dice {means[method][0]:.3f} -> {verdict} (target {target}). "
+              f"Lowest {min(dice_values):.3f}. {len(under_target)} image(s) under {target}: {under_target}")
+
+    return image_names, scores, means
 
 
 def run_phase2(dataset, enhancer_names):
     split = split_dataset(dataset)
     development, test, _ = split
     write_split_manifest(split)
-    print(f"Tuning on {len(development)} development images. Evaluating {len(test)} Patient {HOLDOUT_PATIENT} images.")
-    references, classes, radii = tune_segmentation(development, enhancer_names)
-    print(f"Shared settings: Multi-Otsu classes={classes}, Watershed (erode, dilate)={radii}, Gaussian sigma={SEG_SIGMA}")
+    print(f"Training images: {len(development)} (Patients other than {HOLDOUT_PATIENT}). "
+          f"Test images: {len(test)} (Patient {HOLDOUT_PATIENT}).")
+    classes, radii = OTSU_CLASSES, WATERSHED_SETTINGS
+    print(f"Settings: Multi-Otsu classes={classes}, "
+          f"Watershed (band width, core radius, background width)={radii}, Gaussian sigma={SEG_SIGMA}, "
+          f"liver search area=left {LIVER_SEARCH_FRACTION:g} of the body")
 
     per_image, averages, settings = [], [], []
     for name in enhancer_names:
-        rows, means = evaluate_segmentation(test, name, references[name], classes, radii)
-        for row in rows:
-            per_image.append([name] + row)
-        averages.append([name, len(rows), *means])
-        settings.append([name, classes, *radii, SEG_SIGMA, *references[name]])
+        for image_set, images in (("training", development), ("test", test)):
+            image_names, scores, means = evaluate_segmentation(images, image_set, name, classes, radii)
+            methods = list(scores)
+            for index, image_name in enumerate(image_names):
+                row = [name, image_set, image_name]
+                for method in methods:
+                    row += scores[method][index]
+                per_image.append(row)
+            average_row = [name, image_set, len(image_names)]
+            for method in methods:
+                average_row += list(means[method])
+            averages.append(average_row)
+        settings.append([name, classes, *radii, SEG_SIGMA, LIVER_SEARCH_FRACTION])
 
-    metrics = ["otsu_dice", "otsu_iou", "watershed_dice", "watershed_iou"]
+    metrics = []
+    for method in methods:
+        prefix = METHOD_COLUMN_PREFIX[method]
+        metrics += [f"{prefix}_dice", f"{prefix}_iou"]
     for filename, columns, rows in (
-        ("phase2_results.csv", ["enhancer", "image", *metrics], per_image),
-        ("phase2_means.csv", ["enhancer", "images", *metrics], averages),
-        ("phase2_settings.csv", ["enhancer", "otsu_classes", "watershed_erode", "watershed_dilate",
-                                "gaussian_sigma", "liver_mean", "liver_std", "liver_side"], settings),
+        ("phase2_results.csv", ["enhancer", "image_set", "image", *metrics], per_image),
+        ("phase2_means.csv", ["enhancer", "image_set", "images", *metrics], averages),
+        ("phase2_settings.csv", ["enhancer", "otsu_classes", "watershed_band_width", "watershed_core_radius",
+                                "watershed_background_width", "gaussian_sigma", "liver_search_fraction"], settings),
     ):
         with open(os.path.join(RESULT_DIR, filename), "w", newline="") as fh:
             writer = csv.writer(fh)
             writer.writerow(columns)
             writer.writerows(rows)
- 
- 
-# ----------------------------------------------------------------------------
+
+
 def main():
     step = ""
     if len(sys.argv) > 1:
