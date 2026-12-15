@@ -50,10 +50,10 @@ BODY_PCT = (5, 95)
 DICE_TARGET = 0.75
 SEG_SIGMA = 2.0               # Gaussian smoothing before segmentation
 LIVER_SEARCH_FRACTION = 0.5   # look for the liver in the left half of the body's width
-# OTSU_CLASSES and WATERSHED_SETTINGS were chosen by mean Dice on the training images,
-# with the HE and Bilateral enhancers. The masks were used only to score each try.
-# The search tried 3, 4 and 5 classes, and every combination of band width 1.0, 1.5, 2.0, 2.5,
-# core radius 3, 5, 7, 10 and background width 2.5, 3.5.
+
+# OTSU_CLASSES and WATERSHED_SETTINGS were chosen by mean Dice on the training images
+# The search tried 3, 4 and 5 classes, and every combination of band width 1.0, 1.5, 2.0, 2.5, core radius 3, 5, 7, 10 and background width 2.5, 3.5.
+
 OTSU_CLASSES = 5
 OTSU_CLEANUP_RADII = (7, 7)           # opening and closing radius
 WATERSHED_SETTINGS = (2.5, 5, 3.5)    # band width, core radius, background width
@@ -420,7 +420,7 @@ def run_phase1(dataset):
         row["selected"] = row["method"] == best
 
     print(f"Averages over {len(dataset)} development images")
-    print(f"{'method':>12} | {'PSNR (dB)':>9} | {'CNR':>7} | {'Liver std':>9} | {'PSNR 0–1':>8} | {'CNR 0–1':>8} | score")
+    print(f"{'method':>12} | {'PSNR (dB)':>9} | {'CNR':>7} | {'Liver std':>9} | {'PSNR 0-1':>8} | {'CNR 0-1':>8} | score")
     for row in rows:
         print(f"{row['method']:>12} | {row['avg_psnr']:9.3f} | {row['avg_cnr']:7.3f} | "
               f"{row['avg_liver_gray_std']:9.3f} | {row['normalized_psnr']:8.4f} | "
