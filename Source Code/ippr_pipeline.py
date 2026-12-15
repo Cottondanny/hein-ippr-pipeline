@@ -35,8 +35,8 @@ IMG_DIR = os.path.join(DATASET_DIR, "images")
 MASK_DIR = os.path.join(DATASET_DIR, "masks")
 RESULT_DIR = os.path.join(DATASET_DIR, "results_enhancement")
 
-# Patients and split. Patients 1 and 2 are the training images. Patient 7 is held out,
-# and its last N_TEST exported slices are the test images.
+# Split: Patients 1 and 2 are training. Patient 7 is held out: its last N_TEST slices are the segmentation_test
+# images (scored in Phase 2), and its other slices are the testing images, kept back for the prototype and classifier.
 PATIENT_IDS = (1, 2, 7)
 HOLDOUT_PATIENT = 7
 N_TEST = 10
@@ -243,7 +243,7 @@ def split_dataset(dataset):
     for patient in PATIENT_IDS:
         if patient != HOLDOUT_PATIENT:
             if not by_patient[patient]:
-                raise ValueError(f"No development slices for patient {patient}")
+                raise ValueError(f"No training slices for patient {patient}")
             development.extend(by_patient[patient])
     held_out = by_patient[HOLDOUT_PATIENT]
     if len(held_out) < N_TEST:
@@ -256,7 +256,7 @@ def write_split_manifest(split):
     with open(os.path.join(RESULT_DIR, "split.csv"), "w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(["image", "patient", "slice", "split"])
-        for role, entries in zip(("development", "evaluation", "unused_holdout"), split):
+        for role, entries in zip(("training", "segmentation_test", "testing"), split):
             for name, _, _ in entries:
                 writer.writerow([name, *sort_key(name), role])
 
@@ -419,7 +419,7 @@ def run_phase1(dataset):
     for row in rows:
         row["selected"] = row["method"] == best
 
-    print(f"Averages over {len(dataset)} development images")
+    print(f"Averages over {len(dataset)} training images")
     print(f"{'method':>12} | {'PSNR (dB)':>9} | {'CNR':>7} | {'Liver std':>9} | {'PSNR 0-1':>8} | {'CNR 0-1':>8} | score")
     for row in rows:
         print(f"{row['method']:>12} | {row['avg_psnr']:9.3f} | {row['avg_cnr']:7.3f} | "

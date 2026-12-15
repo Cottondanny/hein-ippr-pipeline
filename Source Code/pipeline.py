@@ -253,10 +253,18 @@ def run_on_dataset():
         sys.exit(f"No {labels_path}. Run export in ippr_pipeline.py first.")
     with open(labels_path, newline="") as fh:
         label_rows = list(csv.DictReader(fh))
+    # The "testing" images in split.csv are kept out of this CSV, to test the prototype and classifier later.
+    split_path = os.path.join(DATASET_DIR, "results_enhancement", "split.csv")
+    if not os.path.isfile(split_path):
+        sys.exit(f"No {split_path}. Run phase1 in ippr_pipeline.py first.")
+    with open(split_path, newline="") as fh:
+        testing = {row["image"] for row in csv.DictReader(fh) if row["split"] == "testing"}
 
     rows = []
     for label_row in label_rows:
         name = label_row["image"]
+        if name in testing:
+            continue
         image = cv2.imread(os.path.join(IMG_DIR, name), cv2.IMREAD_GRAYSCALE)
         if image is None:
             raise ValueError(f"Could not read image {name}")
@@ -270,7 +278,7 @@ def run_on_dataset():
         writer.writerow(CSV_COLUMNS)
         writer.writerows(rows)
     labels = [row[-1] for row in rows]
-    print(f"{len(rows)} images. Label 0 (no liver): {labels.count(NO_LIVER)}, "
+    print(f"{len(rows)} images ({len(testing)} testing images left out). Label 0 (no liver): {labels.count(NO_LIVER)}, "
           f"1 (liver, no tumor): {labels.count(LIVER)}, 2 (liver + tumor): {labels.count(LIVER_AND_TUMOR)}")
     print(f"Saved {FEATURES_CSV}")
 

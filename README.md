@@ -27,9 +27,10 @@ flowchart LR
 | Reference mask | The liver drawn by the experts, saved in the `masks/` folder. In the code it is called `mask` or `truth`. It is used only to score results and to write labels. |
 | Body mask | Every pixel inside the patient's outline, made by `body_mask(image)` and called `body` in the code. It is found from the image alone and also catches the scanner table under the patient. |
 | Predicted liver mask | The liver the pipeline finds, without looking at the reference mask. In the code it is called `liver_mask` or `pred`. |
-| Training | The slices used to choose the fixed settings and to check the 75% average Dice target. In this project, these are the slices from Patients 1 and 2. The code calls them development slices. |
+| Training | The slices used to choose the fixed settings and to check the 75% average Dice target. In this project, these are the slices from Patients 1 and 2. They are marked `training` in `split.csv`. |
 | Holdout | A patient set aside while the settings are chosen. Here, all of Patient 7 is held out. |
-| Test | The slices used to measure how well the chosen settings work on an unseen patient. The pipeline scores the last ten exported slices from Patient 7. The pipeline marks the rest as `unused_holdout` in `split.csv`. |
+| Segmentation test | The slices used to measure how well the chosen settings work on an unseen patient. The pipeline scores the last ten exported slices from Patient 7 and marks them `segmentation_test` in `split.csv`. |
+| Testing | The other ten Patient 7 slices, marked `testing` in `split.csv`. No step uses them, and they are left out of the features CSV, so they can be used to test the prototype and the classifier. |
 
 ## Settings
 
@@ -91,6 +92,6 @@ Hein Pipeline/
 | File | What it does |
 | --- | --- |
 | [ippr_pipeline.py](Source%20Code/ippr_pipeline.py) | Holds the settings and runs extraction, PNG export, enhancement, and segmentation. A prototype can call `predict_liver_slice(image)` for one image. |
-| [pipeline.py](Source%20Code/pipeline.py) | The prototype pipeline. It keeps only the winners (Bilateral, then Watershed) and adds Phase 3: 16 features measured on the liver, one row per image, labelled 0 (no liver), 1 (liver, no tumor) or 2 (liver and tumor). Other code calls `process_slice(image)`. Run it alone with `python3 "Source Code/pipeline.py"` to write `results_features/phase3_features.csv`. |
+| [pipeline.py](Source%20Code/pipeline.py) | The prototype pipeline. It keeps only the winners (Bilateral, then Watershed) and adds Phase 3: 16 features measured on the liver, one row per image, labelled 0 (no liver), 1 (liver, no tumor) or 2 (liver and tumor). Other code calls `process_slice(image)`. Run it alone with `python3 "Source Code/pipeline.py"` to write `results_features/phase3_features.csv`. It reads `split.csv` (written by `phase1`) and leaves out the `testing` images, so the CSV has 45 rows. |
 
-The results folder contains `split.csv` with the patient and slice assignments, `phase1_results.csv` with the enhancer ranking, and `phase2_results.csv` and `phase2_means.csv` with the segmentation scores for the training and test images.
+The results folder contains `split.csv` with the patient, slice and split (`training`, `segmentation_test` or `testing`) of each image, `phase1_results.csv` with the enhancer ranking, and `phase2_results.csv` and `phase2_means.csv` with the segmentation scores for the training and test images.
