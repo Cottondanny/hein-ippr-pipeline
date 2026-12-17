@@ -7,18 +7,31 @@ Phase 3  16 features are measured on the liver that Phase 2 found.
 Run on the exported dataset (writes one CSV, one row per image):
     python3 "Source Code/pipeline.py"
 
+Save the 3-panel segmentation figure for one image (our result, the doctor's
+ground truth, and the two laid on top of each other):
+    python3 "Source Code/pipeline.py" showcase                  # uses SHOWCASE_IMAGE
+    python3 "Source Code/pipeline.py" showcase p7_slice_356.png # any image in the dataset
+
 Use from other code (for example the prototype or the classifier):
     from pipeline import process_slice, FEATURE_NAMES
     result = process_slice(gray_uint8_image)
     result.features      # FEATURE_NAMES -> value
+
+Get the segmentation figure without saving a file (for example for a button in an interface):
+    from pipeline import make_showcase
+    showcase = make_showcase(gray_uint8_image, doctor_mask)   # doctor_mask may be None
+    showcase.figure      # a matplotlib Figure to show in the window
+    showcase.dice, showcase.iou                               # None when there is no doctor mask
 """
 import os
 import csv
 import sys
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import cv2
 import numpy as np
+from matplotlib.figure import Figure   # a figure that is not tied to any window, so any interface can show it
+from matplotlib.patches import Patch
 from scipy import ndimage as ndi
 from scipy import stats
 from skimage.feature import graycomatrix, graycoprops
@@ -33,6 +46,12 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))   # t
 DATASET_DIR = os.path.join(PROJECT_DIR, "Images", "output", "dataset_percentile")
 IMG_DIR = os.path.join(DATASET_DIR, "images")
 FEATURES_CSV = os.path.join(DATASET_DIR, "results_features", "phase3_features.csv")
+MASK_DIR = os.path.join(DATASET_DIR, "masks")    # the doctor's ground-truth liver masks
+SEGMENTATION_DIR = os.path.join(DATASET_DIR, "results_segmentation")
+
+# The image shown in the 3-panel figure. It is a "testing" image from Patient 7, so the
+# pipeline settings were never tuned on it. Any image name in the dataset works.
+SHOWCASE_IMAGE = "p7_slice_390.png"
 
 # Phase 2 settings, the same values ippr_pipeline.py chose on the training images.
 SEG_SIGMA = 2.0                       # Gaussian smoothing before segmentation
@@ -283,5 +302,108 @@ def run_on_dataset():
     print(f"Saved {FEATURES_CSV}")
 
 
+# ----------------------------------------------------------------------------
+# Segmentation figure for the report: our result, ground truth, and the overlap
+# ----------------------------------------------------------------------------
+RED, GREEN, YELLOW = (255, 0, 0), (0, 200, 0), (255, 220, 0)
+
+
+def draw_border(color_image, mask, rgb):
+    """Draw the outer border of a mask, 2 pixels thick, onto an RGB image."""
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cv2.drawContours(color_image, contours, -1, rgb, 2)
+
+
+def tint(color_image, mask, rgb, strength=0.45):
+    """Paint a see-through colour over the pixels inside a mask."""
+    color_image[mask] = ((1 - strength) * color_image[mask] + strength * np.array(rgb)).astype(np.uint8)
+
+
+class Showcase(NamedTuple):
+    figure: Figure        # the panels, ready to show in a window or save
+    liver_mask: np.ndarray
+    dice: Optional[float]   # None when there is no doctor's mask
+    iou: Optional[float]
+
+
+def make_showcase(image, truth=None, name="", liver_mask=None):
+    """Build the segmentation figure for one slice and return it. Nothing is saved.
+
+    image       grayscale uint8 slice
+    truth       the doctor's mask (0/255 or True/False), or None for a new scan with no mask
+    name        optional text added to the left title, for example the file name
+    liver_mask  optional: our mask if process_slice already ran, so it is not run twice
+
+    With a mask: 3 panels. Left: our liver (red). Middle: the doctor's liver (green).
+    Right: both together, where yellow = both agree, red = we marked it but the doctor did not,
+    green = we missed it. Without a mask: only the left panel, and dice and iou are None."""
+    ours = process_slice(image).liver_mask if liver_mask is None else liver_mask   # the ground truth is NOT used
+    gray_rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+    left = gray_rgb.copy()
+    tint(left, ours, RED)
+    draw_border(left, ours, RED)
+    left_title = f"Our segmentation result ({name})" if name else "Our segmentation result"
+
+    if truth is None:
+        figure = Figure(figsize=(6.5, 6.5), layout="constrained")
+        panel = figure.subplots()
+        panel.imshow(left)
+        panel.set_title(left_title, fontsize=14)
+        panel.axis("off")
+        return Showcase(figure, ours, None, None)
+
+    truth = np.asarray(truth) > 0
+    if truth.shape != image.shape:
+        raise ValueError(f"The doctor's mask is {truth.shape} but the image is {image.shape}.")
+    both = ours & truth
+    only_ours = ours & ~truth
+    only_truth = truth & ~ours
+    total = ours.sum() + truth.sum()
+    dice = float(2 * both.sum() / total) if total else 1.0
+    union = (ours | truth).sum()
+    iou = float(both.sum() / union) if union else 1.0
+
+    middle = gray_rgb.copy()
+    tint(middle, truth, GREEN)
+    draw_border(middle, truth, GREEN)
+    right = gray_rgb.copy()
+    tint(right, both, YELLOW, 0.55)
+    tint(right, only_ours, RED, 0.75)
+    tint(right, only_truth, GREEN, 0.75)
+    draw_border(right, truth, GREEN)
+    draw_border(right, ours, RED)
+
+    figure = Figure(figsize=(18, 6.5), layout="constrained")
+    panels = figure.subplots(1, 3)
+    titles = [left_title, "Doctor's ground truth", f"Overlap (Dice {dice:.3f}, IoU {iou:.3f})"]
+    for panel, picture, title in zip(panels, (left, middle, right), titles):
+        panel.imshow(picture)
+        panel.set_title(title, fontsize=14)
+        panel.axis("off")
+    panels[2].legend(handles=[Patch(color=np.array(YELLOW) / 255, label="Both agree"),
+                              Patch(color=np.array(RED) / 255, label="Ours only (extra)"),
+                              Patch(color=np.array(GREEN) / 255, label="Doctor only (missed)")],
+                     loc="lower right", fontsize=10, framealpha=0.9)
+    return Showcase(figure, ours, dice, iou)
+
+
+def save_segmentation_showcase(name=SHOWCASE_IMAGE):
+    """Read one dataset image and its doctor's mask by file name, then save the 3-panel figure."""
+    image = cv2.imread(os.path.join(IMG_DIR, name), cv2.IMREAD_GRAYSCALE)
+    truth = cv2.imread(os.path.join(MASK_DIR, name), cv2.IMREAD_GRAYSCALE)
+    if image is None or truth is None:
+        sys.exit(f"Could not read {name} from {IMG_DIR} and {MASK_DIR}.")
+    showcase = make_showcase(image, truth, name[:-4])
+
+    os.makedirs(SEGMENTATION_DIR, exist_ok=True)
+    out_path = os.path.join(SEGMENTATION_DIR, f"segmentation_showcase_{name[:-4]}.png")
+    showcase.figure.savefig(out_path, dpi=150, bbox_inches="tight")
+    print(f"{name}: Dice {showcase.dice:.3f}, IoU {showcase.iou:.3f}")
+    print(f"Saved {out_path}")
+
+
 if __name__ == "__main__":
-    run_on_dataset()
+    if len(sys.argv) > 1 and sys.argv[1] == "showcase":
+        save_segmentation_showcase(sys.argv[2] if len(sys.argv) > 2 else SHOWCASE_IMAGE)
+    else:
+        run_on_dataset()
