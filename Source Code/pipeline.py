@@ -1,35 +1,13 @@
-"""Prototype pipeline: the winning method of each phase, chained together.
-
-Phase 1  Bilateral filter enhances the slice.
-Phase 2  Marker-controlled Watershed finds the whole liver.
-Phase 3  16 features are measured on the liver that Phase 2 found.
-
-Run on the exported dataset (writes one CSV, one row per image):
-    python3 "Source Code/pipeline.py"
-
-Save the 3-panel segmentation figure for one image (our result, the doctor's
-ground truth, and the two laid on top of each other):
-    python3 "Source Code/pipeline.py" showcase                  # uses SHOWCASE_IMAGE
-    python3 "Source Code/pipeline.py" showcase p7_slice_356.png # any image in the dataset
-
-Use from other code (for example the prototype or the classifier):
-    from pipeline import process_slice, FEATURE_NAMES
-    result = process_slice(gray_uint8_image)
-    result.features      # FEATURE_NAMES -> value
-
-Get the segmentation figure without saving a file (for example for a button in an interface):
-    from pipeline import make_showcase
-    showcase = make_showcase(gray_uint8_image, doctor_mask)   # doctor_mask may be None
-    showcase.figure      # a matplotlib Figure to show in the window
-    showcase.dice, showcase.iou                               # None when there is no doctor mask
-"""
+"""Prototype pipeline: the winning method of each phase, chained together"""
 import os
 import csv
 import sys
-from typing import NamedTuple, Optional
+import math
+from typing import NamedTuple
 
 import cv2
 import numpy as np
+import matplotlib.pyplot as plt
 from matplotlib.figure import Figure   # a figure that is not tied to any window, so any interface can show it
 from matplotlib.patches import Patch
 from scipy import ndimage as ndi
@@ -39,18 +17,15 @@ from skimage.filters import sobel, threshold_otsu
 from skimage.measure import label, regionprops
 from skimage.segmentation import watershed
 
-# ----------------------------------------------------------------------------
-# Settings
-# ----------------------------------------------------------------------------
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))   # the Hein Pipeline folder
 DATASET_DIR = os.path.join(PROJECT_DIR, "Images", "output", "dataset_percentile")
 IMG_DIR = os.path.join(DATASET_DIR, "images")
 FEATURES_CSV = os.path.join(DATASET_DIR, "results_features", "phase3_features.csv")
 MASK_DIR = os.path.join(DATASET_DIR, "masks")    # the doctor's ground-truth liver masks
-SEGMENTATION_DIR = os.path.join(DATASET_DIR, "results_segmentation")
 
-# The image shown in the 3-panel figure. It is a "testing" image from Patient 7, so the
-# pipeline settings were never tuned on it. Any image name in the dataset works.
+WINDOW_WIDTH = 1400   # pixels: wider figures are shrunk to fit a laptop screen when shown
+
+# Image for the 3-panel figure: a Patient 7 testing image, never used to tune the settings.
 SHOWCASE_IMAGE = "p7_slice_390.png"
 
 # Phase 2 settings, the same values ippr_pipeline.py chose on the training images.
@@ -79,18 +54,12 @@ FEATURE_NAMES = [
 CSV_COLUMNS = ["image", *FEATURE_NAMES, "liver+tumor"]
 
 
-# ----------------------------------------------------------------------------
-# Phase 1: enhancement (winner: Bilateral)
-# ----------------------------------------------------------------------------
 def enhance(image):
     """Smoothing that keeps edges: each pixel becomes a weighted average of
     neighbours that are both close by and similar in brightness."""
     return cv2.bilateralFilter(image, d=9, sigmaColor=25, sigmaSpace=75)
 
 
-# ----------------------------------------------------------------------------
-# Phase 2: liver segmentation (winner: marker-controlled Watershed)
-# ----------------------------------------------------------------------------
 class LiverBrightness(NamedTuple):
     """This image's liver brightness, measured from the image itself."""
     mean: float
@@ -191,9 +160,6 @@ def segment_liver(smoothed, body, liver):
     return keep_liver_component(clean_mask(flooded == 2, *WATERSHED_CLEANUP_RADII))
 
 
-# ----------------------------------------------------------------------------
-# Phase 3: features of the liver
-# ----------------------------------------------------------------------------
 def glcm_features(enhanced, region):
     """Texture from the gray-level co-occurrence matrix (GLCM) of the region only.
     Pixels outside the region get level 0, and that row and column are dropped,
@@ -255,9 +221,23 @@ def process_slice(image):
     return SliceResult(enhanced, liver_mask, liver_features(enhanced, smoothed, body, liver_mask, liver))
 
 
-# ----------------------------------------------------------------------------
-# Running on the exported dataset
-# ----------------------------------------------------------------------------
+def read_gray(folder, name):
+    """One PNG as a grayscale uint8 image. cv2.imread returns None instead of failing, so check."""
+    image = cv2.imread(os.path.join(folder, name), cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        raise ValueError(f"Could not read {os.path.join(folder, name)}")
+    return image
+
+
+def testing_image_names():
+    """The images marked "testing" in split.csv, in slice order."""
+    split_path = os.path.join(DATASET_DIR, "results_enhancement", "split.csv")
+    if not os.path.isfile(split_path):
+        sys.exit(f"No {split_path}. Run phase1 in ippr_pipeline.py first.")
+    with open(split_path, newline="") as fh:
+        return sorted(row["image"] for row in csv.DictReader(fh) if row["split"] == "testing")
+
+
 def image_label(row):
     """0 = no liver, 1 = liver without tumor, 2 = liver with tumor, from a labels.csv row."""
     if row["liver"] == "0":
@@ -273,21 +253,14 @@ def run_on_dataset():
     with open(labels_path, newline="") as fh:
         label_rows = list(csv.DictReader(fh))
     # The "testing" images in split.csv are kept out of this CSV, to test the prototype and classifier later.
-    split_path = os.path.join(DATASET_DIR, "results_enhancement", "split.csv")
-    if not os.path.isfile(split_path):
-        sys.exit(f"No {split_path}. Run phase1 in ippr_pipeline.py first.")
-    with open(split_path, newline="") as fh:
-        testing = {row["image"] for row in csv.DictReader(fh) if row["split"] == "testing"}
+    testing = set(testing_image_names())
 
     rows = []
     for label_row in label_rows:
         name = label_row["image"]
         if name in testing:
             continue
-        image = cv2.imread(os.path.join(IMG_DIR, name), cv2.IMREAD_GRAYSCALE)
-        if image is None:
-            raise ValueError(f"Could not read image {name}")
-        result = process_slice(image)
+        result = process_slice(read_gray(IMG_DIR, name))
         features = [result.features[feature] for feature in FEATURE_NAMES]
         rows.append([name, *features, image_label(label_row)])
 
@@ -302,9 +275,6 @@ def run_on_dataset():
     print(f"Saved {FEATURES_CSV}")
 
 
-# ----------------------------------------------------------------------------
-# Segmentation figure for the report: our result, ground truth, and the overlap
-# ----------------------------------------------------------------------------
 RED, GREEN, YELLOW = (255, 0, 0), (0, 200, 0), (255, 220, 0)
 
 
@@ -319,91 +289,174 @@ def tint(color_image, mask, rgb, strength=0.45):
     color_image[mask] = ((1 - strength) * color_image[mask] + strength * np.array(rgb)).astype(np.uint8)
 
 
-class Showcase(NamedTuple):
-    figure: Figure        # the panels, ready to show in a window or save
-    liver_mask: np.ndarray
-    dice: Optional[float]   # None when there is no doctor's mask
-    iou: Optional[float]
+def dice_and_iou(ours, truth):
+    """Dice = 2 x overlap / (our size + doctor's size). IoU = overlap / everything either marked."""
+    both = (ours & truth).sum()
+    total = ours.sum() + truth.sum()
+    union = (ours | truth).sum()
+    dice = float(2 * both / total) if total else 1.0
+    iou = float(both / union) if union else 1.0
+    return dice, iou
 
 
-def make_showcase(image, truth=None, name="", liver_mask=None):
-    """Build the segmentation figure for one slice and return it. Nothing is saved.
+def ours_picture(image, ours):
+    """The CT slice with our liver in red."""
+    picture = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+    tint(picture, ours, RED)
+    draw_border(picture, ours, RED)
+    return picture
 
-    image       grayscale uint8 slice
-    truth       the doctor's mask (0/255 or True/False), or None for a new scan with no mask
-    name        optional text added to the left title, for example the file name
-    liver_mask  optional: our mask if process_slice already ran, so it is not run twice
 
-    With a mask: 3 panels. Left: our liver (red). Middle: the doctor's liver (green).
-    Right: both together, where yellow = both agree, red = we marked it but the doctor did not,
-    green = we missed it. Without a mask: only the left panel, and dice and iou are None."""
-    ours = process_slice(image).liver_mask if liver_mask is None else liver_mask   # the ground truth is NOT used
-    gray_rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-    left = gray_rgb.copy()
-    tint(left, ours, RED)
-    draw_border(left, ours, RED)
+def truth_picture(image, truth):
+    """The CT slice with the doctor's liver in green."""
+    picture = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+    tint(picture, truth, GREEN)
+    draw_border(picture, truth, GREEN)
+    return picture
+
+
+def overlap_picture(image, ours, truth):
+    """The CT slice with yellow = both agree, red = ours only, green = doctor only."""
+    picture = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+    tint(picture, ours & truth, YELLOW, 0.55)
+    tint(picture, ours & ~truth, RED, 0.75)
+    tint(picture, truth & ~ours, GREEN, 0.75)
+    draw_border(picture, truth, GREEN)
+    draw_border(picture, ours, RED)
+    return picture
+
+
+def colour_key():
+    """The legend squares for the overlap picture."""
+    return [Patch(color=np.array(YELLOW) / 255, label="Both agree"),
+            Patch(color=np.array(RED) / 255, label="Ours only (extra)"),
+            Patch(color=np.array(GREEN) / 255, label="Doctor only (missed)")]
+
+
+def make_showcase(image, ours, truth=None, name=""):
+    """The figure for one slice: our liver, the doctor's liver, and the overlap.
+    Without a doctor's mask (a new scan) only our liver is shown."""
     left_title = f"Our segmentation result ({name})" if name else "Our segmentation result"
-
     if truth is None:
         figure = Figure(figsize=(6.5, 6.5), layout="constrained")
         panel = figure.subplots()
-        panel.imshow(left)
+        panel.imshow(ours_picture(image, ours))
         panel.set_title(left_title, fontsize=14)
         panel.axis("off")
-        return Showcase(figure, ours, None, None)
+        return figure
 
     truth = np.asarray(truth) > 0
     if truth.shape != image.shape:
         raise ValueError(f"The doctor's mask is {truth.shape} but the image is {image.shape}.")
-    both = ours & truth
-    only_ours = ours & ~truth
-    only_truth = truth & ~ours
-    total = ours.sum() + truth.sum()
-    dice = float(2 * both.sum() / total) if total else 1.0
-    union = (ours | truth).sum()
-    iou = float(both.sum() / union) if union else 1.0
-
-    middle = gray_rgb.copy()
-    tint(middle, truth, GREEN)
-    draw_border(middle, truth, GREEN)
-    right = gray_rgb.copy()
-    tint(right, both, YELLOW, 0.55)
-    tint(right, only_ours, RED, 0.75)
-    tint(right, only_truth, GREEN, 0.75)
-    draw_border(right, truth, GREEN)
-    draw_border(right, ours, RED)
-
+    dice, iou = dice_and_iou(ours, truth)
     figure = Figure(figsize=(18, 6.5), layout="constrained")
     panels = figure.subplots(1, 3)
-    titles = [left_title, "Doctor's ground truth", f"Overlap (Dice {dice:.3f}, IoU {iou:.3f})"]
-    for panel, picture, title in zip(panels, (left, middle, right), titles):
+    pictures = (ours_picture(image, ours), truth_picture(image, truth), overlap_picture(image, ours, truth))
+    titles = (left_title, "Doctor's ground truth", f"Overlap (Dice {dice:.3f}, IoU {iou:.3f})")
+    for panel, picture, title in zip(panels, pictures, titles):
         panel.imshow(picture)
         panel.set_title(title, fontsize=14)
         panel.axis("off")
-    panels[2].legend(handles=[Patch(color=np.array(YELLOW) / 255, label="Both agree"),
-                              Patch(color=np.array(RED) / 255, label="Ours only (extra)"),
-                              Patch(color=np.array(GREEN) / 255, label="Doctor only (missed)")],
-                     loc="lower right", fontsize=10, framealpha=0.9)
-    return Showcase(figure, ours, dice, iou)
+    panels[2].legend(handles=colour_key(), loc="lower right", fontsize=10, framealpha=0.9)
+    return figure
 
 
-def save_segmentation_showcase(name=SHOWCASE_IMAGE):
-    """Read one dataset image and its doctor's mask by file name, then save the 3-panel figure."""
-    image = cv2.imread(os.path.join(IMG_DIR, name), cv2.IMREAD_GRAYSCALE)
-    truth = cv2.imread(os.path.join(MASK_DIR, name), cv2.IMREAD_GRAYSCALE)
-    if image is None or truth is None:
-        sys.exit(f"Could not read {name} from {IMG_DIR} and {MASK_DIR}.")
-    showcase = make_showcase(image, truth, name[:-4])
+def show(windows):
+    """Open each (window title, figure) pair in its own window, like a plot in R.
+    The command waits until every window is closed."""
+    for title, figure in windows:
+        figure.set_dpi(min(figure.dpi, WINDOW_WIDTH / figure.get_figwidth()))
+        plt.figure(figure).canvas.manager.set_window_title(title)
+    plt.show()
 
-    os.makedirs(SEGMENTATION_DIR, exist_ok=True)
-    out_path = os.path.join(SEGMENTATION_DIR, f"segmentation_showcase_{name[:-4]}.png")
-    showcase.figure.savefig(out_path, dpi=150, bbox_inches="tight")
-    print(f"{name}: Dice {showcase.dice:.3f}, IoU {showcase.iou:.3f}")
-    print(f"Saved {out_path}")
+
+def show_segmentation_showcase(name=SHOWCASE_IMAGE):
+    """The "showcase" command: show the figure for one dataset image."""
+    image = read_gray(IMG_DIR, name)
+    truth = read_gray(MASK_DIR, name) > 0
+    ours = process_slice(image).liver_mask   # the ground truth is NOT used to find the liver
+    dice, iou = dice_and_iou(ours, truth)
+    print(f"{name}: Dice {dice:.3f}, IoU {iou:.3f}")
+    show([(name, make_showcase(image, ours, truth, name[:-4]))])
+
+
+class TestedImage(NamedTuple):
+    name: str                 # without ".png"
+    image: np.ndarray
+    truth: np.ndarray         # the doctor's mask
+    result: SliceResult       # our liver mask and the 16 features, for the classifier
+    dice: float
+    iou: float
+
+    def showcase(self):
+        return make_showcase(self.image, self.result.liver_mask, self.truth, self.name)
+
+
+class TestingRun(NamedTuple):
+    images: list              # TestedImage per testing image, in the order given
+    best: TestedImage         # highest Dice
+    worst: TestedImage        # lowest Dice (the first one on a tie)
+    mean_dice: float
+    overview: Figure          # every testing image in one grid
+
+
+def make_overview(images, best, worst):
+    """One figure with the overlap picture of every image, at most 5 per row."""
+    columns = min(5, len(images))
+    rows = math.ceil(len(images) / columns)
+    figure = Figure(figsize=(3.6 * columns, 3.9 * rows + 0.6), layout="constrained")
+    panels = figure.subplots(rows, columns, squeeze=False).ravel()
+    for panel in panels:
+        panel.axis("off")
+    for panel, tested in zip(panels, images):
+        panel.imshow(overlap_picture(tested.image, tested.result.liver_mask, tested.truth))
+        tag = "  (BEST)" if tested is best else "  (WORST)" if tested is worst else ""
+        panel.set_title(f"{tested.name}\nDice {tested.dice:.3f}{tag}", fontsize=11)
+    figure.legend(handles=colour_key(), loc="outside lower center", ncol=3, fontsize=10)
+    return figure
+
+
+def run_testing_images(image_dir, mask_dir, names=None):
+    """Segment every image, score it against the doctor's mask (same file name in mask_dir), and pick
+    the best and the worst by Dice. names defaults to every PNG in image_dir."""
+    if names is None:
+        names = sorted(name for name in os.listdir(image_dir) if name.endswith(".png"))
+    images = []
+    for name in names:
+        image = read_gray(image_dir, name)
+        truth = read_gray(mask_dir, name) > 0
+        result = process_slice(image)
+        images.append(TestedImage(name[:-4], image, truth, result, *dice_and_iou(result.liver_mask, truth)))
+    best = max(images, key=lambda tested: tested.dice)
+    worst = min(images, key=lambda tested: tested.dice)
+    mean_dice = float(np.mean([tested.dice for tested in images]))
+    return TestingRun(images, best, worst, mean_dice, make_overview(images, best, worst))
+
+
+def show_testing_run(image_dir, mask_dir, names=None):
+    """The "testing" command: print every score and show the overview, best and worst figures."""
+    run = run_testing_images(image_dir, mask_dir, names)
+    print(f"{'image':>16} | {'Dice':>6} | {'IoU':>6}")
+    for tested in run.images:
+        print(f"{tested.name + '.png':>16} | {tested.dice:6.3f} | {tested.iou:6.3f}")
+    print(f"Mean Dice {run.mean_dice:.3f}. Best {run.best.name}.png ({run.best.dice:.3f}), "
+          f"worst {run.worst.name}.png ({run.worst.dice:.3f}).")
+    show([("All testing images", run.overview),
+          (f"Best: {run.best.name}", run.best.showcase()),
+          (f"Worst: {run.worst.name}", run.worst.showcase())])
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command == "showcase":
+        show_segmentation_showcase(sys.argv[2] if len(sys.argv) > 2 else SHOWCASE_IMAGE)
+    elif command == "testing" and len(sys.argv) > 3:
+        show_testing_run(sys.argv[2], sys.argv[3])
+    elif command == "testing":
+        show_testing_run(IMG_DIR, MASK_DIR, testing_image_names())
+    else:
+        run_on_dataset()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "showcase":
-        save_segmentation_showcase(sys.argv[2] if len(sys.argv) > 2 else SHOWCASE_IMAGE)
-    else:
-        run_on_dataset()
+    main()
